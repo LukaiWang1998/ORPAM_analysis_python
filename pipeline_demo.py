@@ -5,6 +5,9 @@
 Created on Wed Dec 10 12:09:07 2025
 
 @author: Admin
+
+Showing the ORPAM data processing pipeline with one case
+The whole process is GPU-accelerated: now takes minutes to finish the data processing that takes hours on MATLAB with CPU
 """
 
 import os
@@ -15,7 +18,7 @@ from skimage.transform import resize
 # import h5py
 import torch
 from scipy.io import savemat
-import matplotlib.pyplot as plt
+# import matplotlib.pyplot as plt
 import hdf5storage
 import torch.nn.functional as F
 from scipy.ndimage import median_filter
@@ -54,9 +57,6 @@ def align_bscans(raw_data1, Noffset):
 
     print(">>>>>>> DATA ALIGNMENT COMPLETE")
     return raw_aligned
-
-
-
 
 def spectrum_map_gpu(raw_data, fs, batch_size=None, show_progress=True):
     """
@@ -151,7 +151,6 @@ def spectrum_map_gpu(raw_data, fs, batch_size=None, show_progress=True):
 
     return freq, P_total
 
-
 def get_max_spectral_features(spectra_cube, freq, dB_vas):
     """
     spectra_cube : torch tensor (n_freq, N, M) on GPU
@@ -189,7 +188,6 @@ def get_max_spectral_features(spectra_cube, freq, dB_vas):
 
     return max_val_map, max_freq_map
 
-# ==================== MEAN FREQUENCY CALCULATION ====================
 def calculate_mean_frequency_gpu(spectra_cube, freq):
     """
     Calculate intensity-weighted mean frequency map on GPU.
@@ -566,6 +564,76 @@ def get_folder_names(parent_folder, exclude_list=None):
 
     return folder_names
 
+def stitch_bidirectional_volume(
+    volume,
+    ALinesPerBScan=1000,
+):
+    """
+    Bidirectional OR-PAM volume stitching:
+    odd/even split → crop → concatenate → resize.
+
+    Works for:
+      - raw RF data
+      - envelope data
+      - log-compressed data
+      - any (depth, A-lines, B-scans) volume
+
+    Parameters
+    ----------
+    volume : np.ndarray
+        Shape (depth, ALines, BScans)
+    ALinesPerBScan : int
+        Target number of A-lines (default = 1000)
+
+    Returns
+    -------
+    volume_stitched : np.ndarray
+        Shape (depth, ALinesPerBScan, BScans), float32
+    """
+
+    # ---------------- Fixed system geometry ----------------
+    odd_top_crop = 120
+    odd_bottom_crop = 100
+
+    even_crop_end = ALinesPerBScan - odd_top_crop
+    even_crop_start = even_crop_end - odd_top_crop - odd_bottom_crop + 1  # MATLAB-style
+
+    # ---------------- Split odd / even B-scans ----------------
+    vol_odd  = volume[:, :, 0::2]   # MATLAB 1:2:end
+    vol_even = volume[:, :, 1::2]   # MATLAB 2:2:end
+
+    # ---------------- Crop ----------------
+    vol_odd_crop = vol_odd[
+        :, 
+        odd_top_crop : -odd_bottom_crop, 
+        :
+    ]
+
+    vol_even_crop = vol_even[
+        :, 
+        even_crop_start - 1 : even_crop_end,
+        :
+    ]
+
+    # ---------------- Concatenate ----------------
+    vol_concat = np.concatenate(
+        (vol_odd_crop, vol_even_crop),
+        axis=1
+    )
+
+    # ---------------- Resize ----------------
+    depth, _, n_bscans = volume.shape
+
+    vol_resized = resize(
+        vol_concat,
+        (depth, ALinesPerBScan, n_bscans),
+        order=1,               # linear interpolation
+        preserve_range=True,
+        anti_aliasing=False
+    )
+
+    return vol_resized.astype(np.float32)
+
 def ORPAM_recon(raw_data1, info, dB, BLinesPerCScan, device="cuda"):
     """
     Python equivalent of MATLAB ORPAM_recon.m
@@ -624,6 +692,22 @@ def ORPAM_recon(raw_data1, info, dB, BLinesPerCScan, device="cuda"):
 
     # ---------------- Log compression ----------------
     log_DAS_data = dynamic_ranging_log_compression_gpu(RF_DAS_env, dB)
+    
+    # ---------------- Crop and Concatenation (ONCE, NumPy) ----------------
+    RF_raw_all_np = stitch_bidirectional_volume(
+        RF_raw_all.detach().cpu().numpy()
+    )
+    RF_Sum_all_np = stitch_bidirectional_volume(
+        RF_Sum_all.detach().cpu().numpy()
+    )
+    RF_DAS_env_np = stitch_bidirectional_volume(
+        RF_DAS_env.detach().cpu().numpy()
+    )
+    
+    # Move back to torch
+    RF_raw_all = torch.from_numpy(RF_raw_all_np).to(device)
+    RF_Sum_all = torch.from_numpy(RF_Sum_all_np).to(device)
+    RF_DAS_env = torch.from_numpy(RF_DAS_env_np).to(device)
 
     # ---------------- MIP / PIP projection ----------------
     signal_offset = 11
@@ -700,18 +784,13 @@ def ORPAM_recon(raw_data1, info, dB, BLinesPerCScan, device="cuda"):
     
     return im_plot_out, RF_out
 
-
 ## Basic parameters
 fs = 20e6
 dB_vas = 50  # threshold in dB
 dB = 40
 dataPerAline = 256
 ALinesPerBScan = 1000
-odd_top_crop = 120
-odd_bottom_crop = 100
 Noffset = 0
-even_crop_end = ALinesPerBScan - odd_top_crop
-even_crop_start = even_crop_end - odd_top_crop - odd_bottom_crop + 1
 
 file_path = r"\\10.229.121.108\workspace\Lukai\ORPAM ANALYSIS\info_ORPAM.npz"
 data = np.load(file_path, allow_pickle=True)
@@ -741,7 +820,6 @@ h = h / np.sum(h)
 
 # Test case
 Data_Path = r'\\10.229.121.108\DataArchive\ORPAM_Data\EndometrialCancer\20250505_McCourt_normal_49\posterior.bin'
-# Data_Path = r"\\10.229.121.108\DataArchive\ORPAM_Data\EndometrialCancer\20250224_Sanders_normal_19\endometrium.bin"
 
 # 1. File size
 fileSizeBytes = os.path.getsize(Data_Path)
@@ -778,115 +856,86 @@ im_plot, RF = ORPAM_recon(
 )
 
 save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
-save_path_mat = os.path.join(save_folder, "RF_Sum_all.mat")
-hdf5storage.savemat(
-    save_path_mat,
-    {"RF_Sum_all": RF["RF_Sum_all"]},
-    format="7.3"
-)
 
-print(f"Saved as .mat to: {save_path_mat}")
-
-save_path_mat = os.path.join(save_folder, "im_plot.mat")
-im_plot_np = im_plot
-savemat(save_path_mat, {
-    'im_plot': im_plot_np
-})
-print(f"Saved as .mat to: {save_path_mat}")
-
-## Resize raw_data for frequency analysis
-# Extract odd and even B-scans
-raw_data1_odd  = raw_data1[:, :, 0::2]   # MATLAB 1:2:end  -> Python 0::2
-raw_data1_even = raw_data1[:, :, 1::2]   # MATLAB 2:2:end  -> Python 1::2
-
-# Step 1: Crop
-raw_data1_odd_crop  = raw_data1_odd[:, odd_top_crop : -odd_bottom_crop, :]
-raw_data1_even_crop = raw_data1_even[:, even_crop_start-1 : even_crop_end, :]
-
-# Step 2: Concatenate along the A-line dimension (2nd dim → axis=1)
-raw_data1_crop_combined = np.concatenate((raw_data1_odd_crop, raw_data1_even_crop), axis=1)
-
-raw_data1_resized = resize(
-    raw_data1_crop_combined,
-    (raw_data1_odd.shape[0], ALinesPerBScan, BLinesPerCScan),
-    order=1,               # linear interpolation (same default as imresize3)
-    preserve_range=True,   # keep original intensity values
-    anti_aliasing=False
-)
-
-raw_data1_resized = np.swapaxes(raw_data1_resized, 1, 2)
+raw_data1_resized = stitch_bidirectional_volume(raw_data1)
 raw_data1_resized = raw_data1_resized.astype(np.float32)
-raw_data1_resized = np.swapaxes(raw_data1_resized, 1, 2)
 
 freq, spectra_cube = spectrum_map_gpu(raw_data1_resized, fs)
 mean_freq_map = calculate_mean_frequency_gpu(spectra_cube, freq)
 max_val_map, max_freq_map = get_max_spectral_features(spectra_cube, freq, dB_vas)
 
-spectra_cube_np = spectra_cube.detach().cpu().numpy()
+spectra_cube = spectra_cube.detach().cpu().numpy()
+
+## Save data
+save_path_mat = os.path.join(save_folder, "RF.mat")
+if os.path.exists(save_path_mat):
+    os.remove(save_path_mat)
+
+hdf5storage.savemat(
+    save_path_mat,
+    {
+        "RF_raw_all": RF["RF_raw_all"],
+        "RF_Sum_all": RF["RF_Sum_all"],
+        "RF_DAS_env": RF["RF_DAS_env"],
+    },
+    format="7.3"
+)
+
+save_path_mat = os.path.join(save_folder, "im_plot.mat")
+if os.path.exists(save_path_mat):
+    os.remove(save_path_mat)
+    
+savemat(save_path_mat, {
+    'im_plot': im_plot
+})
+
 save_path_mat = os.path.join(save_folder, "spectra_cube.mat")
 if os.path.exists(save_path_mat):
     os.remove(save_path_mat)
-
 hdf5storage.savemat(
     save_path_mat,
-    {"spectra_cube": spectra_cube_np},
+    {"spectra_cube": spectra_cube},
     format="7.3"
 )
-print(f"Saved as .mat to: {save_path_mat}")
 
-
-save_path_mat = os.path.join(save_folder, "raw_data1_resized.mat")
-if os.path.exists(save_path_mat):
-    os.remove(save_path_mat)
-
-hdf5storage.savemat(
-    save_path_mat,
-    {"raw_data1_resized": raw_data1_resized},
-    format="7.3"
+np.savez_compressed(
+    os.path.join(save_folder, "RF.npz"),
+    RF_raw_all=RF["RF_raw_all"],
+    RF_Sum_all=RF["RF_Sum_all"],
+    RF_DAS_env=RF["RF_DAS_env"],
 )
-print(f"Saved as .mat to: {save_path_mat}")
 
-save_path_mat = os.path.join(save_folder, "raw_data1.mat")
-if os.path.exists(save_path_mat):
-    os.remove(save_path_mat)
-
-hdf5storage.savemat(
-    save_path_mat,
-    {"raw_data1": raw_data1},
-    format="7.3"
+np.savez_compressed(
+    os.path.join(save_folder, "im_plot.npz"),
+    im_plot=im_plot
 )
-print(f"Saved as .mat to: {save_path_mat}")
 
-save_path_mat = os.path.join(save_folder, "max_val_map.mat")
-max_val_map_np = max_val_map.detach().cpu().numpy()
-savemat(save_path_mat, {
-    'max_val_map': max_val_map_np
-})
-print(f"Saved as .mat to: {save_path_mat}")
-
-save_path_mat = os.path.join(save_folder, "max_freq_map.mat")
-max_freq_map_np = max_freq_map.detach().cpu().numpy()
-savemat(save_path_mat, {
-    'max_freq_map': max_freq_map_np
-})
-print(f"Saved as .mat to: {save_path_mat}")
-
-plt.figure(figsize=(8, 6))
-plt.imshow(max_val_map.cpu().numpy().T, cmap='hot', aspect='equal')
-plt.colorbar()
-plt.title('Max value Map')
-plt.xlabel('X')
-plt.ylabel('Y')
-plt.show()
-
-# Visualize the mean frequency map
-plt.figure(figsize=(10, 8))
-plt.imshow(mean_freq_map.cpu().numpy(), cmap='jet', aspect='equal')
-plt.colorbar(label='Mean Frequency (Hz)')
-plt.title('Mean Frequency Map (GPU Accelerated)')
-plt.xlabel('X')
-plt.ylabel('Y')
-plt.show()
+np.savez_compressed(
+    os.path.join(save_folder, "spectra_cube.npz"),
+    spectra_cube=spectra_cube
+)
 
 
+
+
+# save_path_mat = os.path.join(save_folder, "raw_data1_resized.mat")
+# if os.path.exists(save_path_mat):
+#     os.remove(save_path_mat)
+# hdf5storage.savemat(
+#     save_path_mat,
+#     {"raw_data1_resized": raw_data1_resized},
+#     format="7.3"
+# )
+
+# save_path_mat = os.path.join(save_folder, "max_val_map.mat")
+# max_val_map_np = max_val_map.detach().cpu().numpy()
+# savemat(save_path_mat, {
+#     'max_val_map': max_val_map_np
+# })
+
+# save_path_mat = os.path.join(save_folder, "max_freq_map.mat")
+# max_freq_map_np = max_freq_map.detach().cpu().numpy()
+# savemat(save_path_mat, {
+#     'max_freq_map': max_freq_map_np
+# })
 
