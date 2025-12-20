@@ -6,18 +6,6 @@ Created on Wed Dec 10 12:09:07 2025
 
 @author: Admin
 """
-# import os
-# import math
-
-# dataPerAline = 256
-# ALinesPerBScan = 1000
-
-# F = r'\\10.229.121.108\DataArchive\ORPAM_Data\EndometrialCancer\20250415_Theker_hyperplasia_39\anterior.bin'
-# fileSizeBytes = os.path.getsize(F)
-# print('File size (bytes):', fileSizeBytes)
-
-# BLinesPerCScan = math.floor(fileSizeBytes / 8 / ALinesPerBScan / dataPerAline)
-
 
 import os
 import math
@@ -26,12 +14,12 @@ from tqdm import tqdm
 from skimage.transform import resize
 # import h5py
 import torch
-from scipy.io import loadmat, savemat
+from scipy.io import savemat
 import matplotlib.pyplot as plt
 import hdf5storage
 import torch.nn.functional as F
 from scipy.ndimage import median_filter
-from tqdm import tqdm
+# from tqdm import tqdm
 
 def align_bscans(raw_data1, Noffset):
     """
@@ -67,160 +55,190 @@ def align_bscans(raw_data1, Noffset):
     print(">>>>>>> DATA ALIGNMENT COMPLETE")
     return raw_aligned
 
-def spectrum_map_gpu_fast(raw_data, fs):
-    """
-    Optimized GPU implementation of spectrum mapping.
+# def spectrum_map_gpu(raw_data, fs, batch_size=None):
+#     """
+#     Further optimized version with fused operations and batch processing.
     
-    Args:
-        raw_data: numpy array or torch tensor of shape (T, N, M) or (N, M, T)
-        fs: sampling frequency (Hz)
+#     Args:
+#         raw_data: numpy array of shape (T, N, M) or (N, M, T)
+#         fs: sampling frequency (Hz)
+#         batch_size: optional batch size for large datasets
     
-    Returns:
-        freq: numpy array of frequency bins (one-sided)
-        spectra: torch tensor on GPU of shape (n_freq, N, M)
-    """
+#     Returns:
+#         freq: frequency array
+#         spectra: power spectra
+#     """
+#     # Convert to numpy if needed
+#     if isinstance(raw_data, torch.Tensor):
+#         raw_np = raw_data.cpu().numpy()
+#     else:
+#         raw_np = np.asarray(raw_data, dtype=np.float32)
     
-    # ---- 1. Preprocessing on CPU (faster for small operations) ----
-    raw_np = np.asarray(raw_data, dtype=np.float32)
+#     # Ensure time dimension is first
+#     if raw_np.shape[-1] < raw_np.shape[0]:
+#         raw_np = np.moveaxis(raw_np, -1, 0)
     
-    # If time dimension is last (N, M, 256), reshape
-    if raw_np.shape[-1] < raw_np.shape[0]:
-        raw_np = np.moveaxis(raw_np, -1, 0)  # (256, N, M)
+#     T, N, M = raw_np.shape
+#     n_fft = 2 ** int(np.ceil(np.log2(T)))
+#     n_freq = n_fft // 2 + 1
     
-    T, N, M = raw_np.shape
+#     # ---- 1. Process in batches if data is large ----
+#     if batch_size is None:
+#         # Auto-determine batch size based on GPU memory
+#         free_memory = torch.cuda.mem_get_info()[0]  # Free memory in bytes
+#         # Estimate memory needed per pixel
+#         bytes_per_pixel = T * 4  # float32
+#         max_pixels = int(free_memory * 0.8 / bytes_per_pixel)  # Use 80% of free memory
+#         batch_size = min(N * M, max(max_pixels // T, 1))
     
-    # ---- 2. Calculate parameters ----
-    n_fft = 2 ** int(np.ceil(np.log2(T)))
-    n_freq = n_fft // 2 + 1
+#     # Initialize output
+#     P_total = torch.zeros((n_freq, N, M), device='cuda', dtype=torch.float32)
     
-    # ---- 3. Move to GPU as single tensor ----
-    # Use pinned memory for faster transfer
-    raw_tensor = torch.as_tensor(raw_np, dtype=torch.float32)
+#     # Create window once
+#     window = torch.hann_window(T, device='cuda').reshape(-1, 1)
     
-    # Transfer to GPU in one go
-    raw = raw_tensor.to('cuda', non_blocking=True)
+#     # Process in batches
+#     total_pixels = N * M
+#     num_batches = (total_pixels + batch_size - 1) // batch_size
     
-    # ---- 4. Remove DC using Tensor Cores (mixed precision) ----
-    with torch.cuda.amp.autocast(enabled=True):  # Use Tensor Cores if available
-        raw_mean = raw.mean(dim=0, keepdim=True)
-        raw_center = raw - raw_mean
+#     for batch_idx in range(num_batches):
+#         start_idx = batch_idx * batch_size
+#         end_idx = min(start_idx + batch_size, total_pixels)
         
-        # ---- 5. FFT with optimal parameters ----
-        # Use optimized FFT size (powers of 2)
-        # Apply Hann window to reduce spectral leakage
-        window = torch.hann_window(T, device='cuda').reshape(-1, 1, 1)
-        windowed = raw_center * window
+#         # Reshape batch
+#         batch_size_actual = end_idx - start_idx
+#         batch_indices = np.unravel_index(
+#             np.arange(start_idx, end_idx), 
+#             (N, M)
+#         )
         
-        # Perform FFT
-        Y = torch.fft.rfft(windowed, n=n_fft, dim=0)
+#         # Extract batch data
+#         batch_data = raw_np[:, batch_indices[0], batch_indices[1]]  # (T, batch_size)
         
-        # ---- 6. Power spectrum calculation (optimized) ----
-        # Use in-place operations and fused operations
-        magnitude = Y.abs()
-        P = torch.empty_like(magnitude, device='cuda')
+#         # Move to GPU
+#         batch_tensor = torch.as_tensor(
+#             batch_data, 
+#             dtype=torch.float32, 
+#             device='cuda'
+#         )
         
-        # One-sided power spectrum
-        scale = 1.0 / n_fft
-        P = (magnitude * scale) ** 2
+#         # Process batch
+#         with torch.cuda.amp.autocast(enabled=True):
+#             # Remove DC and apply window
+#             batch_mean = batch_tensor.mean(dim=0, keepdim=True)
+#             batch_centered = batch_tensor - batch_mean
+#             windowed = batch_centered * window
+            
+#             # FFT
+#             Y = torch.fft.rfft(windowed, n=n_fft, dim=0)
+            
+#             # Power spectrum
+#             P_batch = (Y.abs() / n_fft) ** 2
+#             if n_freq > 2:
+#                 P_batch[1:-1] *= 2
         
-        # Double for non-DC, non-Nyquist bins
-        if n_freq > 2:
-            P[1:-1] *= 2.0
+#         # Store results
+#         P_total[:, batch_indices[0], batch_indices[1]] = P_batch
     
-    # ---- 7. Frequency axis (calculate on GPU, move to CPU) ----
-    freq = (fs * torch.arange(n_freq, device='cuda') / n_fft).cpu().numpy()
+#     # Frequency axis
+#     freq = (fs * torch.arange(n_freq, device='cuda') / n_fft).cpu().numpy()
     
-    return freq, P
+#     return freq, P_total
 
-def spectrum_map_gpu(raw_data, fs, batch_size=None):
+
+def spectrum_map_gpu(raw_data, fs, batch_size=None, show_progress=True):
     """
-    Further optimized version with fused operations and batch processing.
-    
+    GPU-accelerated spectrum mapping with optional progress bar.
+
     Args:
         raw_data: numpy array of shape (T, N, M) or (N, M, T)
         fs: sampling frequency (Hz)
         batch_size: optional batch size for large datasets
-    
+        show_progress: bool, show tqdm progress bar
+
     Returns:
-        freq: frequency array
-        spectra: power spectra
+        freq: frequency array (numpy)
+        spectra: torch.Tensor (n_freq, N, M) on GPU
     """
     # Convert to numpy if needed
     if isinstance(raw_data, torch.Tensor):
         raw_np = raw_data.cpu().numpy()
     else:
         raw_np = np.asarray(raw_data, dtype=np.float32)
-    
+
     # Ensure time dimension is first
     if raw_np.shape[-1] < raw_np.shape[0]:
         raw_np = np.moveaxis(raw_np, -1, 0)
-    
+
     T, N, M = raw_np.shape
     n_fft = 2 ** int(np.ceil(np.log2(T)))
     n_freq = n_fft // 2 + 1
-    
-    # ---- 1. Process in batches if data is large ----
+
+    # ---- Determine batch size automatically ----
     if batch_size is None:
-        # Auto-determine batch size based on GPU memory
-        free_memory = torch.cuda.mem_get_info()[0]  # Free memory in bytes
-        # Estimate memory needed per pixel
+        free_memory = torch.cuda.mem_get_info()[0]  # bytes
         bytes_per_pixel = T * 4  # float32
-        max_pixels = int(free_memory * 0.8 / bytes_per_pixel)  # Use 80% of free memory
+        max_pixels = int(free_memory * 0.8 / bytes_per_pixel)
         batch_size = min(N * M, max(max_pixels // T, 1))
-    
-    # Initialize output
-    P_total = torch.zeros((n_freq, N, M), device='cuda', dtype=torch.float32)
-    
-    # Create window once
-    window = torch.hann_window(T, device='cuda').reshape(-1, 1)
-    
-    # Process in batches
+
+    # Output tensor
+    P_total = torch.zeros((n_freq, N, M), device="cuda", dtype=torch.float32)
+
+    # Hann window (reuse once)
+    window = torch.hann_window(T, device="cuda").reshape(-1, 1)
+
     total_pixels = N * M
     num_batches = (total_pixels + batch_size - 1) // batch_size
-    
-    for batch_idx in range(num_batches):
+
+    # ---- Progress bar wrapper ----
+    batch_iter = range(num_batches)
+    if show_progress:
+        batch_iter = tqdm(batch_iter, desc="Spectrum mapping (GPU)", unit="batch")
+
+    # ---- Main loop ----
+    for batch_idx in batch_iter:
         start_idx = batch_idx * batch_size
         end_idx = min(start_idx + batch_size, total_pixels)
-        
-        # Reshape batch
-        batch_size_actual = end_idx - start_idx
+
+        # Pixel indices
         batch_indices = np.unravel_index(
-            np.arange(start_idx, end_idx), 
+            np.arange(start_idx, end_idx),
             (N, M)
         )
-        
-        # Extract batch data
-        batch_data = raw_np[:, batch_indices[0], batch_indices[1]]  # (T, batch_size)
-        
+
+        # Extract batch: (T, batch_size)
+        batch_data = raw_np[:, batch_indices[0], batch_indices[1]]
+
         # Move to GPU
         batch_tensor = torch.as_tensor(
-            batch_data, 
-            dtype=torch.float32, 
-            device='cuda'
+            batch_data,
+            dtype=torch.float32,
+            device="cuda"
         )
-        
-        # Process batch
+
         with torch.cuda.amp.autocast(enabled=True):
-            # Remove DC and apply window
-            batch_mean = batch_tensor.mean(dim=0, keepdim=True)
-            batch_centered = batch_tensor - batch_mean
+            # Remove DC
+            batch_centered = batch_tensor - batch_tensor.mean(dim=0, keepdim=True)
+
+            # Windowing
             windowed = batch_centered * window
-            
+
             # FFT
             Y = torch.fft.rfft(windowed, n=n_fft, dim=0)
-            
+
             # Power spectrum
             P_batch = (Y.abs() / n_fft) ** 2
             if n_freq > 2:
-                P_batch[1:-1] *= 2
-        
+                P_batch[1:-1] *= 2.0
+
         # Store results
         P_total[:, batch_indices[0], batch_indices[1]] = P_batch
-    
+
     # Frequency axis
-    freq = (fs * torch.arange(n_freq, device='cuda') / n_fft).cpu().numpy()
-    
+    freq = (fs * torch.arange(n_freq, device="cuda") / n_fft).cpu().numpy()
+
     return freq, P_total
+
 
 def get_max_spectral_features(spectra_cube, freq, dB_vas):
     """
@@ -382,24 +400,6 @@ def hilbert_torch(x, dim=0):
     Xf = Xf * h
     return torch.fft.ifft(Xf, dim=dim)
 
-def smooth_with_h(RF_env, h, device):
-    """
-    RF_env : (depth, ALines) tensor
-    h      : 2D numpy array (same as MATLAB 'h')
-    Returns smoothed image (depth, ALines).
-    """
-    kernel = torch.as_tensor(h, device=device, dtype=torch.float32)
-    kh, kw = kernel.shape
-    kernel = kernel.view(1, 1, kh, kw)           # (out_ch,in_ch,H,W)
-
-    x = RF_env.unsqueeze(0).unsqueeze(0)         # (1,1,depth,ALines)
-
-    pad_y = kh // 2
-    pad_x = kw // 2
-    y = F.conv2d(x, kernel, padding=(pad_y, pad_x))
-
-    return y.squeeze(0).squeeze(0)
-
 def _conv2d_same(x2d, k2d):
     """
     x2d: (H, W) float tensor
@@ -470,137 +470,6 @@ def _pad2d_replicate(x2d: torch.Tensor, pad_hw: int) -> torch.Tensor:
     x4 = x2d.unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
     y4 = F.pad(x4, (pad_hw, pad_hw, pad_hw, pad_hw), mode="replicate")
     return y4.squeeze(0).squeeze(0)
-
-def synthetic_aperture_beamforming_gpu(raw_data1_torch,
-                                       info,
-                                       h,
-                                       N,
-                                       N_repeat=1,
-                                       device="cuda"):
-    """
-    GPU version of MATLAB synthetic_aperture_beamforming with matching post-processing:
-    envelope -> pad -> wiener2(3x3) -> deconvlucy(..., 3 iters) -> crop -> clamp.
-    """
-
-    raw_data1_torch = raw_data1_torch.to(device)
-    depth, ALinesPerBScan, BLinesPerCScan = raw_data1_torch.shape
-
-    c        = float(np.array(info["c"]))
-    fs       = float(np.array(info["fs"]))
-    N_ele_bf = int(np.array(info["N_ele_bf"]))
-    xstep    = float(np.array(info["xstep"]))
-    pixel_z  = float(np.array(info["pixel_z"]))
-    t_focus  = float(np.array(info["t_focus"]))
-    Nzeropad = int(np.array(info["Nzeropad"]))
-
-    z_focus = t_focus * c
-
-    SIR    = torch.as_tensor(info["SIR"],       device=device, dtype=torch.float32)
-    HF_can = torch.as_tensor(info["HF_cancel"], device=device, dtype=torch.float32)
-    DC_can = torch.as_tensor(info["DC_cancel"], device=device, dtype=torch.float32)
-
-    # h (PSF) as torch
-    h_t = torch.as_tensor(h, device=device, dtype=torch.float32)
-
-    z_sample = (torch.arange(Nzeropad + depth, device=device, dtype=torch.float32) + 1) * pixel_z
-    z_sample = z_sample[Nzeropad:]  # (depth,)
-
-    RF_raw_all = torch.zeros_like(raw_data1_torch, device=device)
-    RF_Sum_all = torch.zeros_like(raw_data1_torch, device=device)
-
-    bf_radius = (N_ele_bf - 1) // 2
-    pad_hw = int(np.floor(N / 2))
-
-    for idx_bscan in tqdm(range(BLinesPerCScan), desc="SAFT B-scans"):
-        bscan = raw_data1_torch[:, :, idx_bscan]     # (depth, A)
-        bscan = conv_along_depth(bscan, HF_can)      # must match your MATLAB conv2(HF,1,...,'same')
-
-        RF_Sum = bscan
-
-        for idx_order in range(N_repeat):
-            RF_Sum_tmp = torch.zeros_like(RF_Sum)
-            bf_radius_tmp = int(round(bf_radius / (idx_order + 1)))
-
-            for i0 in range(ALinesPerBScan):
-                i_m = i0 + 1
-
-                scan_left_m  = max(1, i_m - bf_radius_tmp)
-                scan_right_m = min(ALinesPerBScan, i_m + bf_radius_tmp)
-
-                scan_left0  = scan_left_m - 1
-                scan_right0 = scan_right_m - 1
-                L_lr = scan_right0 - scan_left0 + 1
-
-                das_raw_data = torch.zeros((depth, L_lr), device=device, dtype=torch.float32)
-
-                for j0 in range(scan_left0, scan_right0 + 1):
-                    j_m = j0 + 1
-                    rf_fil = RF_Sum[:, j0]
-
-                    x = xstep * abs(j_m - i_m)
-
-                    z_diff = z_sample - z_focus
-                    R_z = z_focus + torch.sign(z_diff) * torch.sqrt(x**2 + (z_focus - z_sample)**2)
-                    TOF = R_z / c
-
-                    rxReadPtr = torch.round(TOF * fs) - Nzeropad  # MATLAB-style (1-based)
-                    mask_outside = (rxReadPtr < 1) | (rxReadPtr > depth)
-
-                    rx_idx0 = rxReadPtr.clamp(1, depth).long() - 1
-                    rf_tmp = rf_fil[rx_idx0]
-                    rf_tmp[mask_outside] = 0.0
-
-                    das_raw_data[:, j0 - scan_left0] = rf_tmp
-
-                col_start0 = bf_radius_tmp - i0 + scan_left0
-                col_end0   = bf_radius_tmp - i0 + scan_right0
-                W_tmp = SIR[:, col_start0:col_end0 + 1]  # (depth, L_lr)
-
-                das_raw_data = das_raw_data * W_tmp
-
-                area_z = torch.sum(W_tmp, dim=1)
-                area_z = torch.maximum(area_z, torch.tensor(1.0 + 1e-2, device=device))
-
-                rf_sum0 = torch.sum(das_raw_data, dim=1)
-                rf_sum_squared = (rf_sum0 / area_z) ** 2
-                rf_squared_sum = torch.sum(das_raw_data**2, dim=1) / area_z
-
-                CF_das = rf_sum_squared / (rf_squared_sum + 1e-12)
-                CF_var_das = torch.sqrt(CF_das / (1 + 1e-3 - CF_das + 1e-12))
-                CF_var_das[torch.isnan(CF_var_das)] = 0.0
-
-                RF_Sum_tmp[:, i0] = rf_sum0 * CF_var_das
-
-            RF_Sum = RF_Sum_tmp
-
-        # MATLAB: RF_Sum = conv2(DC_cancel, 1, RF_Sum, 'same'); RF_raw = RF_Sum;
-        RF_Sum = conv_along_depth(RF_Sum, DC_can)
-        RF_raw = RF_Sum.clone()
-
-        # MATLAB: RF_Sum = abs(hilbert(RF_Sum));
-        RF_env = torch.abs(hilbert_torch(RF_Sum, dim=0))
-
-        # MATLAB:
-        # I_pad = padarray(RF_Sum, [floor(N/2), floor(N/2)]);
-        # I_pad = deconvlucy(wiener2(I_pad, [3, 3]), h, 3);
-        # RF_Sum = I_pad(crop back)
-        I_pad = _pad2d_replicate(RF_env, pad_hw)
-
-        I_pad = _wiener2_torch(I_pad, win=(3, 3))
-        I_pad = torch.clamp(I_pad, min=0.0)
-
-        I_pad = _deconvlucy_torch(I_pad, h_t, iters=3)
-        I_pad = torch.clamp(I_pad, min=0.0)
-
-        if pad_hw > 0:
-            RF_out = I_pad[pad_hw:-pad_hw, pad_hw:-pad_hw]
-        else:
-            RF_out = I_pad
-
-        RF_raw_all[:, :, idx_bscan] = RF_raw
-        RF_Sum_all[:, :, idx_bscan] = RF_out
-
-    return RF_raw_all, RF_Sum_all
 
 def synthetic_aperture_beamforming_gpu_accel(
     raw_data1_torch,
@@ -785,18 +654,6 @@ def get_folder_names(parent_folder, exclude_list=None):
 
     return folder_names
 
-# Gaussian PSF (fspecial equivalent)
-def gaussian_psf(size, sigma):
-    ax = torch.arange(-(size // 2), size // 2 + 1, device=im_mip_odd.device)
-    xx, yy = torch.meshgrid(ax, ax, indexing="ij")
-    psf = torch.exp(-(xx**2 + yy**2) / (2 * sigma**2))
-    return psf / psf.sum()
-
-def mat2gray_torch(x, eps=1e-12):
-    x_min = x.min()
-    x_max = x.max()
-    return (x - x_min) / (x_max - x_min + eps)
-
 def ORPAM_recon(raw_data1, info, dB, BLinesPerCScan, device="cuda"):
     """
     Python equivalent of MATLAB ORPAM_recon.m
@@ -932,17 +789,7 @@ def ORPAM_recon(raw_data1, info, dB, BLinesPerCScan, device="cuda"):
     return im_plot_out, RF_out
 
 
-
-parent = r"\\10.229.121.108\DataArchive\ORPAM_Data\EndometrialCancer"
-exclude = ["temp", "backup"]
-
-folders = get_folder_names(parent, exclude)
-print(folders)
-
-
-
-
-
+## Basic parameters
 fs = 20e6
 dB_vas = 50  # threshold in dB
 dB = 40
@@ -963,9 +810,7 @@ sigma = 2
 
 # MATLAB ind = -floor(N/2) : floor(N/2)-1  (to get 21 nums)
 ind = np.arange(-N//2, N//2)   # yields 21 values just like MATLAB
-
 X, Y = np.meshgrid(ind, ind)
-
 h = np.exp(-(X**2 + Y**2) / (2 * sigma * sigma))
 
 # MATLAB uses 1-based indexing: [2,4,6,8,11,14,16,18,20]
@@ -982,8 +827,9 @@ h = np.vstack([
 # Normalize
 h = h / np.sum(h)
 
-
+# Test case
 Data_Path = r'\\10.229.121.108\DataArchive\ORPAM_Data\EndometrialCancer\20250505_McCourt_normal_49\posterior.bin'
+# Data_Path = r"\\10.229.121.108\DataArchive\ORPAM_Data\EndometrialCancer\20250224_Sanders_normal_19\endometrium.bin"
 
 # 1. File size
 fileSizeBytes = os.path.getsize(Data_Path)
@@ -1000,24 +846,17 @@ raw = np.fromfile(Data_Path, dtype='>f8')
 raw = raw.reshape((dataPerAline, ALinesPerBScan * BLinesPerCScan), order='F')
 raw_data1 = raw.reshape((dataPerAline, ALinesPerBScan, BLinesPerCScan), order='F')
 
+# 5. If number of B-scans is odd, drop the last one
+if (raw_data1.shape[2] % 2) == 1:
+    raw_data1 = raw_data1[:, :, :raw_data1.shape[2]-1]
+
 print("raw_data1 shape =", raw_data1.shape)
 
 raw_data1 = align_bscans(raw_data1, Noffset)
 
 print("Aligned data shape:", raw_data1.shape)
 
-# raw_data1 shape: (256, 1000, BLinesPerCScan), dtype big-endian float64
-
-# convert to little-endian float32 for PyTorch
-# raw_data1_le = raw_data1.astype('<f4').copy()
-
-# device = "cuda"
-# raw_data1_torch = torch.from_numpy(raw_data1_le).to(device)
-
-
-
-##
-
+## ORPAM reconstruction
 im_plot, RF = ORPAM_recon(
     raw_data1,
     info,
@@ -1028,146 +867,23 @@ im_plot, RF = ORPAM_recon(
 
 save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
 save_path_mat = os.path.join(save_folder, "RF_Sum_all.mat")
-RF_Sum_all_np = RF["RF_Sum_all"]
-savemat(save_path_mat, {
-    'RF_Sum_all': RF_Sum_all_np
-})
+hdf5storage.savemat(
+    save_path_mat,
+    {"RF_Sum_all": RF["RF_Sum_all"].detach().cpu().numpy()},
+    format="7.3"
+)
+
 print(f"Saved as .mat to: {save_path_mat}")
 
-save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
 save_path_mat = os.path.join(save_folder, "im_plot.mat")
 im_plot_np = im_plot
 savemat(save_path_mat, {
-    'im_plot': im_plot
+    'im_plot': im_plot_np
 })
 print(f"Saved as .mat to: {save_path_mat}")
 
-
-
-
-##
-# RF_raw_all, RF_Sum_all = synthetic_aperture_beamforming_gpu_accel(
-#     raw_data1_torch,
-#     info,
-#     h,
-#     N=N,
-#     N_repeat=1,
-#     device=device
-# )
-
-# save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
-# save_path_mat = os.path.join(save_folder, "RF_Sum_all.mat")
-# RF_Sum_all_np = RF_Sum_all.cpu().numpy()
-# savemat(save_path_mat, {
-#     'RF_Sum_all': RF_Sum_all_np
-# })
-# print(f"Saved as .mat to: {save_path_mat}")
-
-# RF_DAS_env = RF_Sum_all / torch.max(RF_Sum_all)
-# log_DAS_data = dynamic_ranging_log_compression_gpu(RF_DAS_env, dB)
-
-
-
-
-
-
-
-
-
-
-
-##
-# -------------------------------
-# Projection parameters
-# -------------------------------
-# signal_offset = 11
-# data_total = log_DAS_data.shape[0]   # depth
-# z_range = slice(signal_offset - 1, data_total)  # MATLAB → Python index
-
-# projection_method = "MIP"  # or "PIP"
-
-# # Odd B-scans: 1:2:end → Python 0::2
-# # Even B-scans: 2:2:end → Python 1::2
-# if projection_method == "MIP":
-#     im_mip_odd = torch.max(log_DAS_data[z_range, :, 0::2], dim=0).values
-#     im_mip_even = torch.max(log_DAS_data[z_range, :, 1::2], dim=0).values
-# elif projection_method == "PIP":
-#     im_mip_odd = torch.sum(log_DAS_data[z_range, :, 0::2], dim=0)
-#     im_mip_even = torch.sum(log_DAS_data[z_range, :, 1::2], dim=0)
-
-# im_mip_odd = mat2gray_torch(im_mip_odd)
-# im_mip_even = mat2gray_torch(im_mip_even)
-
-
-
-# --------------------------------
-# Deconvolution parameters
-# --------------------------------
-# l_wiener = 5
-# l_sharpen = 7
-
-# psf = gaussian_psf(l_sharpen, l_sharpen)
-
-# # Odd
-# im_mip_odd_correct = _deconvlucy_torch(
-#     _wiener2_torch(im_mip_odd, win=(l_wiener, l_wiener)),
-#     psf,
-#     iters=3
-# )
-
-# # Even
-# im_mip_even_correct = _deconvlucy_torch(
-#     _wiener2_torch(im_mip_even, win=(l_wiener, l_wiener)),
-#     psf,
-#     iters=3
-# )
-
-
-
-# im_plot = torch.cat([
-#     im_mip_odd_correct[
-#         odd_top_crop : -odd_bottom_crop, :
-#     ],
-#     im_mip_even_correct[
-#         even_crop_start - 1 : even_crop_end, :
-#     ]
-# ], dim=0)
-
-# # Wiener filter
-# im_plot = _wiener2_torch(im_plot, win=(5, 5))
-
-# # Resize (MATLAB imresize)
-# im_plot_np = im_plot.detach().cpu().numpy()
-# im_plot_np = resize(
-#     im_plot_np,
-#     (ALinesPerBScan, BLinesPerCScan),
-#     order=1,
-#     preserve_range=True,
-#     anti_aliasing=True
-# )
-
-# # mat2gray
-# im_plot = mat2gray_torch(torch.from_numpy(im_plot_np).to(im_plot.device))
-
-
-# save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
-# save_path_mat = os.path.join(save_folder, "im_plot.mat")
-# im_plot_np = im_plot.detach().cpu().numpy()
-# savemat(save_path_mat, {
-#     'im_plot': im_plot_np
-# })
-# print(f"Saved as .mat to: {save_path_mat}")
-    
-    
-    
-
-
-##
-# 2. If number of B-scans is odd, drop the last one
-if (raw_data1.shape[2] % 2) == 1:
-    raw_data1 = raw_data1[:, :, :raw_data1.shape[2]-1]
-
-# 3. Extract odd and even B-scans
+## Resize raw_data for frequency analysis
+# Extract odd and even B-scans
 raw_data1_odd  = raw_data1[:, :, 0::2]   # MATLAB 1:2:end  -> Python 0::2
 raw_data1_even = raw_data1[:, :, 1::2]   # MATLAB 2:2:end  -> Python 1::2
 
@@ -1187,51 +903,69 @@ raw_data1_resized = resize(
 )
 
 raw_data1_resized = np.swapaxes(raw_data1_resized, 1, 2)
+raw_data1_resized = raw_data1_resized.astype(np.float32)
+raw_data1_resized = np.swapaxes(raw_data1_resized, 1, 2)
 
-# file_path = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\raw_data1_resized.mat"
-
-# with h5py.File(file_path, 'r') as f:
-#     raw_data1_resized = f['raw_data1_resized'][:]    # replace with your variable name
-
-file_path = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\max_freq_map.mat"
-
-data = loadmat(file_path)
-max_freq_map_gt = data['max_freq_map'].T
-
-
-# freq, spectra_cube = spectrum_map_gpu(raw_data1_resized, fs)
 freq, spectra_cube = spectrum_map_gpu(raw_data1_resized, fs)
 mean_freq_map = calculate_mean_frequency_gpu(spectra_cube, freq)
 max_val_map, max_freq_map = get_max_spectral_features(spectra_cube, freq, dB_vas)
 
+spectra_cube_np = spectra_cube.detach().cpu().numpy()
+save_path_mat = os.path.join(save_folder, "spectra_cube.mat")
+if os.path.exists(save_path_mat):
+    os.remove(save_path_mat)
+
+hdf5storage.savemat(
+    save_path_mat,
+    {"spectra_cube": spectra_cube_np},
+    format="7.3"
+)
+print(f"Saved as .mat to: {save_path_mat}")
+
+
+save_path_mat = os.path.join(save_folder, "raw_data1_resized.mat")
+if os.path.exists(save_path_mat):
+    os.remove(save_path_mat)
+
+hdf5storage.savemat(
+    save_path_mat,
+    {"raw_data1_resized": raw_data1_resized},
+    format="7.3"
+)
+print(f"Saved as .mat to: {save_path_mat}")
+
+save_path_mat = os.path.join(save_folder, "raw_data1.mat")
+if os.path.exists(save_path_mat):
+    os.remove(save_path_mat)
+
+hdf5storage.savemat(
+    save_path_mat,
+    {"raw_data1": raw_data1},
+    format="7.3"
+)
+print(f"Saved as .mat to: {save_path_mat}")
+
+save_path_mat = os.path.join(save_folder, "max_val_map.mat")
+max_val_map_np = max_val_map.detach().cpu().numpy()
+savemat(save_path_mat, {
+    'max_val_map': max_val_map_np
+})
+print(f"Saved as .mat to: {save_path_mat}")
+
+save_path_mat = os.path.join(save_folder, "max_freq_map.mat")
+max_freq_map_np = max_freq_map.detach().cpu().numpy()
+savemat(save_path_mat, {
+    'max_freq_map': max_freq_map_np
+})
+print(f"Saved as .mat to: {save_path_mat}")
+
 plt.figure(figsize=(8, 6))
-plt.imshow(max_freq_map.cpu().numpy(), cmap='jet', aspect='equal')
+plt.imshow(max_val_map.cpu().numpy().T, cmap='hot', aspect='equal')
 plt.colorbar()
-plt.title('Max Frequency Map')
+plt.title('Max value Map')
 plt.xlabel('X')
 plt.ylabel('Y')
 plt.show()
-
-plt.figure(figsize=(8, 6))
-plt.imshow(max_freq_map_gt, cmap='jet', aspect='equal')
-plt.colorbar()
-plt.title('Max Frequency Map')
-plt.xlabel('X')
-plt.ylabel('Y')
-plt.show()
-
-max_freq_map_diff = max_freq_map.cpu().numpy() - max_freq_map_gt
-
-plt.figure(figsize=(8, 6))
-plt.imshow(max_freq_map_diff, cmap='jet', aspect='equal', vmin=-1e5, vmax=1e5)
-plt.colorbar()
-plt.title('Max Frequency Map')
-plt.xlabel('X')
-plt.ylabel('Y')
-plt.show()
-
-print("Min:", max_freq_map_diff.min())
-print("Max:", max_freq_map_diff.max())
 
 # Visualize the mean frequency map
 plt.figure(figsize=(10, 8))
@@ -1242,46 +976,5 @@ plt.xlabel('X')
 plt.ylabel('Y')
 plt.show()
 
-save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
-save_path_npy = os.path.join(save_folder, "mean_freq_map.npy")
-save_path_mat = os.path.join(save_folder, "mean_freq_map.mat")
 
-# Create the folder if it doesn't exist
-os.makedirs(save_folder, exist_ok=True)
 
-# Convert to NumPy array (move from GPU to CPU)
-mean_freq_map = mean_freq_map.cpu().numpy()
-
-# Save as .npy file (NumPy format)
-np.save(save_path_npy, mean_freq_map)
-print(f"Saved as .npy to: {save_path_npy}")
-print(f"File size: {os.path.getsize(save_path_npy) / (1024**3):.2f} GB")
-
-# Also save as .mat file for easier MATLAB loading
-savemat(save_path_mat, {
-    'mean_freq_map': mean_freq_map,
-})
-print(f"Saved as .mat to: {save_path_mat}")
-
-# save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Python codes\20251209_orpam_fft\python"
-# save_path_npy = os.path.join(save_folder, "spectra_cube.npy")
-# save_path_mat = os.path.join(save_folder, "spectra_cube.mat")
-
-# # Create the folder if it doesn't exist
-# os.makedirs(save_folder, exist_ok=True)
-
-# # Convert to NumPy array (move from GPU to CPU)
-# spectra_cube_np = spectra_cube.cpu().numpy()
-
-# # Save as .npy file (NumPy format)
-# np.save(save_path_npy, spectra_cube_np)
-# print(f"Saved as .npy to: {save_path_npy}")
-# print(f"File size: {os.path.getsize(save_path_npy) / (1024**3):.2f} GB")
-
-# # Also save as .mat file for easier MATLAB loading
-# savemat(save_path_mat, {
-#     'spectra_cube': spectra_cube_np,
-#     'freq': freq,
-#     'fs': fs
-# })
-# print(f"Saved as .mat to: {save_path_mat}")
