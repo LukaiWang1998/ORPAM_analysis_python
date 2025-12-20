@@ -55,95 +55,7 @@ def align_bscans(raw_data1, Noffset):
     print(">>>>>>> DATA ALIGNMENT COMPLETE")
     return raw_aligned
 
-# def spectrum_map_gpu(raw_data, fs, batch_size=None):
-#     """
-#     Further optimized version with fused operations and batch processing.
-    
-#     Args:
-#         raw_data: numpy array of shape (T, N, M) or (N, M, T)
-#         fs: sampling frequency (Hz)
-#         batch_size: optional batch size for large datasets
-    
-#     Returns:
-#         freq: frequency array
-#         spectra: power spectra
-#     """
-#     # Convert to numpy if needed
-#     if isinstance(raw_data, torch.Tensor):
-#         raw_np = raw_data.cpu().numpy()
-#     else:
-#         raw_np = np.asarray(raw_data, dtype=np.float32)
-    
-#     # Ensure time dimension is first
-#     if raw_np.shape[-1] < raw_np.shape[0]:
-#         raw_np = np.moveaxis(raw_np, -1, 0)
-    
-#     T, N, M = raw_np.shape
-#     n_fft = 2 ** int(np.ceil(np.log2(T)))
-#     n_freq = n_fft // 2 + 1
-    
-#     # ---- 1. Process in batches if data is large ----
-#     if batch_size is None:
-#         # Auto-determine batch size based on GPU memory
-#         free_memory = torch.cuda.mem_get_info()[0]  # Free memory in bytes
-#         # Estimate memory needed per pixel
-#         bytes_per_pixel = T * 4  # float32
-#         max_pixels = int(free_memory * 0.8 / bytes_per_pixel)  # Use 80% of free memory
-#         batch_size = min(N * M, max(max_pixels // T, 1))
-    
-#     # Initialize output
-#     P_total = torch.zeros((n_freq, N, M), device='cuda', dtype=torch.float32)
-    
-#     # Create window once
-#     window = torch.hann_window(T, device='cuda').reshape(-1, 1)
-    
-#     # Process in batches
-#     total_pixels = N * M
-#     num_batches = (total_pixels + batch_size - 1) // batch_size
-    
-#     for batch_idx in range(num_batches):
-#         start_idx = batch_idx * batch_size
-#         end_idx = min(start_idx + batch_size, total_pixels)
-        
-#         # Reshape batch
-#         batch_size_actual = end_idx - start_idx
-#         batch_indices = np.unravel_index(
-#             np.arange(start_idx, end_idx), 
-#             (N, M)
-#         )
-        
-#         # Extract batch data
-#         batch_data = raw_np[:, batch_indices[0], batch_indices[1]]  # (T, batch_size)
-        
-#         # Move to GPU
-#         batch_tensor = torch.as_tensor(
-#             batch_data, 
-#             dtype=torch.float32, 
-#             device='cuda'
-#         )
-        
-#         # Process batch
-#         with torch.cuda.amp.autocast(enabled=True):
-#             # Remove DC and apply window
-#             batch_mean = batch_tensor.mean(dim=0, keepdim=True)
-#             batch_centered = batch_tensor - batch_mean
-#             windowed = batch_centered * window
-            
-#             # FFT
-#             Y = torch.fft.rfft(windowed, n=n_fft, dim=0)
-            
-#             # Power spectrum
-#             P_batch = (Y.abs() / n_fft) ** 2
-#             if n_freq > 2:
-#                 P_batch[1:-1] *= 2
-        
-#         # Store results
-#         P_total[:, batch_indices[0], batch_indices[1]] = P_batch
-    
-#     # Frequency axis
-#     freq = (fs * torch.arange(n_freq, device='cuda') / n_fft).cpu().numpy()
-    
-#     return freq, P_total
+
 
 
 def spectrum_map_gpu(raw_data, fs, batch_size=None, show_progress=True):
@@ -869,7 +781,7 @@ save_folder = r"C:\Users\lukai\OneDrive - Washington University in St. Louis\Pyt
 save_path_mat = os.path.join(save_folder, "RF_Sum_all.mat")
 hdf5storage.savemat(
     save_path_mat,
-    {"RF_Sum_all": RF["RF_Sum_all"].detach().cpu().numpy()},
+    {"RF_Sum_all": RF["RF_Sum_all"]},
     format="7.3"
 )
 
